@@ -11,6 +11,7 @@ export type Agent = {
   vy: number;
   energy: number;
   satisfied?: boolean;
+  sameColor?: number;
 };
 
 export type FieldCell = {
@@ -27,17 +28,32 @@ export type SimulationState = {
   agents: Agent[];
   fields: FieldCell[];
   metrics: Record<string, number>;
+  parameters: Record<string, number>;
+  seed: number;
 };
 
+type Start = Omit<SimulationState, 'parameters' | 'seed'>;
 type Rng = () => number;
 
-export function createSimulation(model: LibraryModel, seed = 42): SimulationState {
-  const rng = mulberry32(seed);
-  const parameters = Object.fromEntries(
+/** The same seed and the same settings always give the same run. */
+export function createSimulation(
+  model: LibraryModel,
+  seed = 42,
+  settings: Record<string, number> = {},
+): SimulationState {
+  const defaults = Object.fromEntries(
     model.defaultParameters.map((parameter) => [parameter.name, parameter.default]),
   );
+  const parameters = { ...defaults, ...settings };
+  return { ...createStart(model.simulationKind, parameters, mulberry32(seed)), parameters, seed };
+}
 
-  switch (model.simulationKind) {
+function createStart(
+  kind: SimulationState['kind'],
+  parameters: Record<string, number>,
+  rng: Rng,
+): Start {
+  switch (kind) {
     case 'wolf-sheep':
       return createWolfSheep(parameters, rng);
     case 'segregation':
@@ -66,7 +82,7 @@ export function stepSimulation(state: SimulationState): SimulationState {
   }
 }
 
-function createWolfSheep(params: Record<string, number>, rng: Rng): SimulationState {
+function createWolfSheep(params: Record<string, number>, rng: Rng): Start {
   const fields = grid(28, 20, () => 0.35 + rng() * 0.65);
   const sheep = agents(params.initialSheep ?? 90, 'sheep', rng, 100, 70);
   const wolves = agents(params.initialWolves ?? 35, 'wolf', rng, 100, 70);
@@ -82,7 +98,9 @@ function createWolfSheep(params: Record<string, number>, rng: Rng): SimulationSt
 }
 
 function stepWolfSheep(state: SimulationState): SimulationState {
-  const fields = state.fields.map((cell) => ({ ...cell, value: Math.min(1, cell.value + 0.015) }));
+  // Eaten grass (0.05) can be eaten again (above 0.5) after about this many ticks.
+  const growth = 0.45 / (state.parameters.grassRegrowth ?? 8);
+  const fields = state.fields.map((cell) => ({ ...cell, value: Math.min(1, cell.value + growth) }));
   const agents = state.agents
     .map((agent) => {
       const nearest = nearestOther(agent, state.agents, agent.kind === 'wolf' ? 'sheep' : 'wolf');
@@ -130,43 +148,68 @@ function stepWolfSheep(state: SimulationState): SimulationState {
   return metrics({ ...state, tick: state.tick + 1, fields, agents: [...survivors, ...born] });
 }
 
-function createSegregation(params: Record<string, number>, rng: Rng): SimulationState {
+const neighborDistance = 9;
+const freeDistance = 1.5;
+
+function createSegregation(params: Record<string, number>, rng: Rng): Start {
   const count = Math.round(((params.density ?? 78) / 100) * 560);
+  const dots = agents(count, 'red', rng, 100, 70).map(
+    (agent, index): Agent => ({
+      ...agent,
+      kind: index % 2 === 0 ? 'red' : 'blue',
+    }),
+  );
   return metrics({
     kind: 'segregation',
     tick: 0,
     width: 100,
     height: 70,
     fields: [],
-    agents: agents(count, 'red', rng, 100, 70).map((agent, index) => ({
-      ...agent,
-      kind: index % 2 === 0 ? 'red' : 'blue',
-    })),
+    agents: askNeighbors(dots, params.similarWanted ?? 35),
     metrics: {},
   });
 }
 
 function stepSegregation(state: SimulationState): SimulationState {
-  const agents = state.agents.map((agent) => {
-    const neighbors = state.agents.filter(
-      (other) => other.id !== agent.id && distance(agent, other) < 9,
-    );
-    const similar = neighbors.filter((other) => other.kind === agent.kind).length;
-    const ratio = neighbors.length === 0 ? 1 : similar / neighbors.length;
-    if (ratio < 0.35) {
-      return {
-        ...agent,
-        x: (agent.x * 1.7 + state.tick * 13) % state.width,
-        y: (agent.y * 1.3 + state.tick * 7) % state.height,
-        satisfied: false,
-      };
+  const rng = stepRng(state);
+  const agents = [...state.agents];
+  agents.forEach((agent, index) => {
+    if (agent.satisfied === false) {
+      agents[index] = { ...agent, ...freePlace(agent, agents, state, rng) };
     }
-    return { ...agent, satisfied: true };
   });
-  return metrics({ ...state, tick: state.tick + 1, agents });
+  return metrics({
+    ...state,
+    tick: state.tick + 1,
+    agents: askNeighbors(agents, state.parameters.similarWanted ?? 35),
+  });
 }
 
-function createTraffic(params: Record<string, number>, rng: Rng): SimulationState {
+/** A dot is satisfied when at least the wanted percentage of its neighbors has its color. */
+function askNeighbors(agents: Agent[], similarWanted: number): Agent[] {
+  return agents.map((agent) => {
+    const neighbors = agents.filter(
+      (other) => other.id !== agent.id && distance(agent, other) < neighborDistance,
+    );
+    const similar = neighbors.filter((other) => other.kind === agent.kind).length;
+    return {
+      ...agent,
+      satisfied: similar * 100 >= similarWanted * neighbors.length,
+      sameColor: neighbors.length === 0 ? undefined : similar / neighbors.length,
+    };
+  });
+}
+
+/** A place drawn by lot where no other dot is. If 200 draws find none, the dot stays. */
+function freePlace(agent: Agent, agents: Agent[], state: SimulationState, rng: Rng) {
+  for (let draw = 0; draw < 200; draw += 1) {
+    const place = { x: rng() * state.width, y: rng() * state.height };
+    if (agents.every((other) => distance(place, other) >= freeDistance)) return place;
+  }
+  return { x: agent.x, y: agent.y };
+}
+
+function createTraffic(params: Record<string, number>, rng: Rng): Start {
   const count = Math.round(params.cars ?? 38);
   const cars = agents(count, 'car', rng, 100, 70).map((agent, index) => ({
     ...agent,
@@ -187,16 +230,17 @@ function createTraffic(params: Record<string, number>, rng: Rng): SimulationStat
 
 function stepTraffic(state: SimulationState): SimulationState {
   const sorted = [...state.agents].sort((a, b) => a.x - b.x);
+  const acceleration = state.parameters.acceleration ?? 0.06;
   const agents = sorted.map((car, index) => {
     const next = sorted[(index + 1) % sorted.length];
     const gap = next.x > car.x ? next.x - car.x : state.width - car.x + next.x;
-    const speed = gap < 8 ? Math.max(0.15, car.vx - 0.18) : Math.min(1.8, car.vx + 0.05);
+    const speed = gap < 8 ? Math.max(0.15, car.vx - 0.18) : Math.min(1.8, car.vx + acceleration);
     return { ...car, vx: speed, x: (car.x + speed) % state.width };
   });
   return metrics({ ...state, tick: state.tick + 1, agents });
 }
 
-function createAnts(params: Record<string, number>, rng: Rng): SimulationState {
+function createAnts(params: Record<string, number>, rng: Rng): Start {
   return metrics({
     kind: 'ants',
     tick: 0,
@@ -216,7 +260,8 @@ function createAnts(params: Record<string, number>, rng: Rng): SimulationState {
 function stepAnts(state: SimulationState): SimulationState {
   const food = { x: 84, y: 18 };
   const home = { x: 50, y: 35 };
-  const fields = state.fields.map((cell) => ({ ...cell, value: cell.value * 0.96 }));
+  const kept = 1 - (state.parameters.evaporation ?? 7) / 100;
+  const fields = state.fields.map((cell) => ({ ...cell, value: cell.value * kept }));
   const ants = state.agents.map((ant) => {
     const target = ant.energy > 0.8 ? home : food;
     const pull = direction(ant, target, 0.45);
@@ -234,7 +279,7 @@ function stepAnts(state: SimulationState): SimulationState {
   return metrics({ ...state, tick: state.tick + 1, fields, agents: ants });
 }
 
-function createMarket(params: Record<string, number>, rng: Rng): SimulationState {
+function createMarket(params: Record<string, number>, rng: Rng): Start {
   const buyers = agents(params.buyers ?? 50, 'buyer', rng, 100, 70);
   const sellers = agents(params.sellers ?? 45, 'seller', rng, 100, 70);
   return metrics({
@@ -253,10 +298,9 @@ function stepMarket(state: SimulationState): SimulationState {
   const pressure =
     state.agents.filter((agent) => agent.kind === 'buyer').length -
     state.agents.filter((agent) => agent.kind === 'seller').length;
-  const nextPrice = Math.max(
-    5,
-    Math.min(95, price + pressure * 0.01 + Math.sin(state.tick / 7) * 0.8),
-  );
+  const volatility = (state.parameters.volatility ?? 6) / 100;
+  const swing = price * volatility * (stepRng(state)() * 2 - 1);
+  const nextPrice = Math.max(5, Math.min(95, price + pressure * 0.01 + swing));
   const agents = state.agents.map((agent) => {
     const center = agent.kind === 'buyer' ? nextPrice : 100 - nextPrice;
     return wrap(
@@ -296,17 +340,28 @@ function grid(cols: number, rows: number, value: () => number): FieldCell[] {
   }));
 }
 
-function metrics(state: SimulationState): SimulationState {
+function metrics<State extends Start>(state: State): State {
   const counts = state.agents.reduce<Record<string, number>>((acc, agent) => {
     acc[agent.kind] = (acc[agent.kind] ?? 0) + 1;
     return acc;
   }, {});
-  const averageSpeed =
-    state.agents.reduce((sum, agent) => sum + Math.abs(agent.vx), 0) /
-    Math.max(1, state.agents.length);
+  const sameColor = state.agents.flatMap((agent) => agent.sameColor ?? []);
+  const own =
+    state.kind === 'segregation'
+      ? { sameColorNeighbors: average(sameColor) }
+      : { averageSpeed: average(state.agents.map((agent) => Math.abs(agent.vx))) };
   const satisfaction =
     state.agents.filter((agent) => agent.satisfied).length / Math.max(1, state.agents.length);
-  return { ...state, metrics: { ...state.metrics, ...counts, averageSpeed, satisfaction } };
+  return { ...state, metrics: { ...state.metrics, ...counts, ...own, satisfaction } };
+}
+
+function average(values: number[]): number {
+  return values.reduce((sum, value) => sum + value, 0) / Math.max(1, values.length);
+}
+
+/** Chance for one step, the same again for the same seed and tick. */
+function stepRng(state: SimulationState): Rng {
+  return mulberry32(Math.imul(state.seed + 1, 0x9e3779b1) + state.tick);
 }
 
 function mulberry32(seed: number): Rng {

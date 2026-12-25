@@ -13,7 +13,12 @@ export function SimulationCanvas({ model }: Props) {
   const [running, setRunning] = useState(false);
   const [speed, setSpeed] = useState(4);
   const [seed, setSeed] = useState(42);
-  const initialState = useMemo(() => createSimulation(model, seed), [model, seed]);
+  const [settings, setSettings] = useState<Record<string, Record<string, number>>>({});
+  const changed = settings[model.id];
+  const initialState = useMemo(
+    () => createSimulation(model, seed, changed),
+    [model, seed, changed],
+  );
   const [state, setState] = useState<SimulationState>(initialState);
 
   useEffect(() => {
@@ -98,6 +103,34 @@ export function SimulationCanvas({ model }: Props) {
         </label>
         <span className="tick-counter">tick {state.tick}</span>
       </div>
+      <div className="parameter-controls" role="group" aria-label="Model settings">
+        {model.defaultParameters.map((parameter) => {
+          const value = changed?.[parameter.name] ?? parameter.default;
+          return (
+            <label className="parameter-control" key={parameter.name}>
+              <span>{parameter.label}</span>
+              <strong>{formatParameter(value, parameter.unit)}</strong>
+              <input
+                aria-label={parameter.label}
+                max={parameter.max}
+                min={parameter.min}
+                onChange={(event) =>
+                  setSettings((current) => ({
+                    ...current,
+                    [model.id]: {
+                      ...current[model.id],
+                      [parameter.name]: Number(event.target.value),
+                    },
+                  }))
+                }
+                step={parameter.step}
+                type="range"
+                value={value}
+              />
+            </label>
+          );
+        })}
+      </div>
       <div className="metrics-grid" aria-label="Simulation metrics">
         {metricEntries.map(([key, value]) => (
           <div className="metric" key={key}>
@@ -108,6 +141,10 @@ export function SimulationCanvas({ model }: Props) {
       </div>
     </section>
   );
+}
+
+function formatParameter(value: number, unit: string): string {
+  return unit.startsWith('%') ? `${value}${unit}` : `${value} ${unit}`;
 }
 
 function formatMetricName(key: string): string {
