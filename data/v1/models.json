@@ -135,8 +135,8 @@
       "license": "See upstream model Info tab",
       "summary": "A Schelling-style neighborhood model showing how mild local preferences can create strong global separation.",
       "mechanics": [
-        "Agents inspect nearby neighbors and decide whether they are satisfied.",
-        "Unsatisfied agents move to empty locations.",
+        "Each dot looks at the neighbors close to it. It is satisfied when at least the wanted share of them has its color.",
+        "A dot that is not satisfied has a dark ring. In the next step it moves to a free place, chosen by lot.",
         "Repeated local moves can amplify into visible global clustering."
       ],
       "defaultParameters": [

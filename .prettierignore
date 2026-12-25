@@ -1,6 +1,0 @@
-dist/
-node_modules/
-coverage/
-playwright-report/
-test-results/
-public/data/v1/*.json
